@@ -19,10 +19,11 @@
 //! LLVM, and embeds its description in the rewritten body, which first
 //! calls `cuprite_runtime::map_slice(values, description, &[scalars...])`.
 //! If that returns 0, the GPU did the work and the function returns.
-//! Otherwise the original body runs, unchanged, and then passes what
+//! Otherwise the CPU loop runs and then passes what
 //! `map_slice` returned to `cuprite_runtime::finished`, which lets the
 //! runtime time it. The driver loads the runtime crate itself
 //! (`--extern force:`), so the rewritten crate never declares it.
+//! A leading call that initializes a table runs before dispatch on both paths.
 
 use std::sync::OnceLock;
 
@@ -49,7 +50,7 @@ use rustc_span::{
 
 use crate::{
     analyze::{self, Verdict},
-    translate::{self, Feature, Leaf, Slice},
+    translate::{self, Feature, Leaf, Slice, Table},
 };
 
 pub(crate) const VAR: &str = "CUPRITE_REPLACE";
@@ -111,10 +112,11 @@ struct Job {
     /// Read-only slice parameters zipped with the slice.
     inputs: Vec<Slice>,
     /// Read-only slice parameters the code indexes, and their element types.
-    tables: Vec<(Local, KTy)>,
+    tables: Vec<Table>,
     /// Numbers read from the other parameters, passed as the stages'
     /// scalars.
     scalars: Vec<Leaf>,
+    after_setup: bool,
 }
 
 /// `x * mul + add` over `u32`, wrapping: what a `CUPRITE_REPLACE` entry
@@ -151,13 +153,18 @@ pub(crate) fn optimized_mir<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> &'tc
             inputs: Vec::new(),
             tables: Vec::new(),
             scalars: Vec::new(),
+            after_setup: false,
         }
     });
     let automatic = || {
+        if !settings.auto && (settings.report.is_none() || !analyze::needs_optimized(tcx, def_id)) {
+            return None;
+        }
+        let verdict = analyze::recognize(tcx, def_id, Some(body))?;
         if !settings.auto {
             return None;
         }
-        Some(match analyze::verdict(tcx, def_id)? {
+        Some(match verdict {
             Verdict::Candidate(map) => Job {
                 outputs: map.outputs,
                 stages: vec![map.function],
@@ -165,6 +172,7 @@ pub(crate) fn optimized_mir<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> &'tc
                 inputs: map.inputs,
                 tables: map.tables,
                 scalars: map.scalars,
+                after_setup: map.setup_result.is_some(),
             },
             Verdict::Repeated(maps, passes) => Job {
                 outputs: maps[0].outputs.clone(),
@@ -173,6 +181,7 @@ pub(crate) fn optimized_mir<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> &'tc
                 inputs: Vec::new(),
                 tables: Vec::new(),
                 scalars: Vec::new(),
+                after_setup: false,
             },
             Verdict::Rejected(_) => return None,
         })
@@ -211,7 +220,7 @@ fn describe(tcx: TyCtxt<'_>, path: &str, job: &Job) -> String {
         entry,
         outputs,
         inputs,
-        tables: job.tables.iter().map(|&(_, ty)| ty).collect(),
+        tables: job.tables.iter().map(|table| table.element).collect(),
         repeated: job.passes.is_some(),
         scalars,
         ptx: compile(tcx, path, &kernel),
@@ -364,14 +373,20 @@ impl<'tcx> Prologue<'_, 'tcx> {
             let bits = self.assign(tcx.types.u64, Rvalue::Cast(CastKind::IntToInt, Operand::Copy(Place::from(answer)), tcx.types.u64));
             return Operand::Copy(Place::from(bits));
         }
-        let mut ty = self.body.local_decls[leaf.param].ty;
+        let (place, ty) = self.field_place(leaf.param, leaf.deref, &leaf.fields);
+        self.place_bits(place, ty)
+    }
+
+    fn field_place(&self, param: Local, deref: bool, fields: &[usize]) -> (Place<'tcx>, Ty<'tcx>) {
+        let tcx = self.tcx;
+        let mut ty = self.body.local_decls[param].ty;
         let mut projection = Vec::new();
-        if leaf.deref {
+        if deref {
             let ty::Ref(_, inner, _) = ty.kind() else { unreachable!("a leaf through a reference") };
             ty = *inner;
             projection.push(ProjectionElem::Deref);
         }
-        for &index in &leaf.fields {
+        for &index in fields {
             let field = translate::fields_of(tcx, ty).expect("the recognizer walked these fields")[index];
             // An array's elements are indexed, the others' fields named.
             projection.push(if matches!(ty.kind(), ty::Array(..)) {
@@ -381,8 +396,24 @@ impl<'tcx> Prologue<'_, 'tcx> {
             });
             ty = field;
         }
-        let place = Place::from(leaf.param).project_deeper(&projection, tcx);
-        self.place_bits(place, ty)
+        (Place::from(param).project_deeper(&projection, tcx), ty)
+    }
+
+    /// Expose just the array field, using the same slice ABI as a table parameter.
+    fn table_parts(&mut self, table: &Table) -> [Operand<'tcx>; 2] {
+        let Some(path) = &table.array else { return self.slice_parts(table.param) };
+        let tcx = self.tcx;
+        let deref = matches!(self.body.local_decls[table.param].ty.kind(), ty::Ref(..));
+        let (place, ty) = self.field_place(table.param, deref, path);
+        let ty::Array(element, _) = ty.kind() else { unreachable!("a table field is an array") };
+        let region = tcx.lifetimes.re_erased;
+        let array = self.assign(Ty::new_imm_ref(tcx, region, ty), Rvalue::Ref(region, BorrowKind::Shared, place));
+        let ty = Ty::new_imm_ref(tcx, region, Ty::new_slice(tcx, *element));
+        let slice = self.assign(ty, Rvalue::Cast(
+            CastKind::PointerCoercion(PointerCoercion::Unsize, CoercionSource::Implicit),
+            Operand::Copy(Place::from(array)), ty,
+        ));
+        self.slice_parts(slice)
     }
 
     /// A slice's address, exposed for the runtime (writable for a `&mut`
@@ -445,9 +476,9 @@ impl<'tcx> Prologue<'_, 'tcx> {
 /// done:    return
 /// ```
 ///
-/// The original entry block moves to the end, and jumps back to it are
-/// redirected, so the original body runs exactly as before when the runtime
-/// declines. Each of its `return`s becomes `finished(copy token) -> done`.
+/// Dispatch replaces the original entry, or the normal successor of a host
+/// setup call. The displaced block and its backedges form the CPU fallback.
+/// Each original return becomes `finished(copy token) -> done`.
 fn rewrite<'tcx>(
     tcx: TyCtxt<'tcx>,
     mut body: Body<'tcx>,
@@ -495,8 +526,11 @@ fn rewrite<'tcx>(
         bits.push(prologue.leaf_bits(leaf));
     }
     let slices = job.outputs[1..].iter().chain(&job.inputs).map(|slice| slice.param);
-    for param in slices.chain(job.tables.iter().map(|&(param, _)| param)) {
+    for param in slices {
         bits.extend(prologue.slice_parts(param));
+    }
+    for table in &job.tables {
+        bits.extend(prologue.table_parts(table));
     }
     let u64_ty = tcx.types.u64;
     let array_ty = Ty::new_array(tcx, u64_ty, bits.len() as u64);
@@ -540,10 +574,20 @@ fn rewrite<'tcx>(
         }
     };
     let blocks = body.basic_blocks_mut();
-    let original = blocks.push(blocks[START_BLOCK].clone());
-    for block in blocks.iter_mut() {
+    // A leading host call keeps its original entry and unwind edge. Only
+    // its normal return reaches dispatch. Backedges into the continuation
+    // stay entirely inside the original CPU body when dispatch declines.
+    let dispatch = if job.after_setup {
+        let TerminatorKind::Call { target: Some(target), .. } = blocks[START_BLOCK].terminator().kind else {
+            unreachable!("matched the optimized setup call")
+        };
+        target
+    } else { START_BLOCK };
+    let original = blocks.push(blocks[dispatch].clone());
+    for (id, block) in blocks.iter_enumerated_mut() {
+        if job.after_setup && id == START_BLOCK { continue }
         block.terminator_mut().successors_mut(|target| {
-            if *target == START_BLOCK {
+            if *target == dispatch {
                 *target = original;
             }
         });
@@ -577,7 +621,7 @@ fn rewrite<'tcx>(
     let mut start = BasicBlockData::new(terminator(call(entry_fn, Box::new(args), token, check)), false);
     start.statements = statements;
     if features.is_empty() {
-        blocks[START_BLOCK] = start;
+        blocks[dispatch] = start;
         return body;
     }
     // `answer = test(bit)` for each feature, in order, then the dispatch.
@@ -587,8 +631,8 @@ fn rewrite<'tcx>(
         let test = Operand::function_handle(tcx, feature.test, &[], span);
         let data = BasicBlockData::new(terminator(call(test, Box::new([Spanned { node: bit, span }]), answer, next)), false);
         next = if index == 0 {
-            blocks[START_BLOCK] = data;
-            START_BLOCK
+            blocks[dispatch] = data;
+            dispatch
         } else {
             blocks.push(data)
         };

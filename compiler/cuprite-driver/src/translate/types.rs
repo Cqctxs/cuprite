@@ -152,37 +152,74 @@ impl Leaf {
 /// How many numbers a parameter may pass.
 const MAX_LEAVES: usize = 256;
 
-/// The numbers in a parameter of plain data: a number, a struct or tuple
-/// of numbers, or a shared reference to one. `None` if it is something
-/// else (with the reason).
-pub(crate) fn leaves<'tcx>(tcx: TyCtxt<'tcx>, param: Local, ty: Ty<'tcx>) -> Result<Vec<Leaf>> {
-    fn walk<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, path: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, KTy)>) -> Result<()> {
+/// A read-only slice argument, or a numeric array inside a shared parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Table {
+    pub(crate) param: Local,
+    pub(crate) element: KTy,
+    /// For an array, its path from the referent. A slice already has a length.
+    pub(crate) array: Option<Vec<usize>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ParameterData {
+    pub(crate) leaves: Vec<Leaf>,
+    pub(crate) tables: Vec<Table>,
+}
+
+/// Keep the scalar ABI for small values. If a shared value exceeds that
+/// budget, pass its numeric arrays through the existing read-only table ABI.
+pub(crate) fn parameter_data<'tcx>(tcx: TyCtxt<'tcx>, param: Local, ty: Ty<'tcx>, host_local: bool) -> Result<ParameterData> {
+    fn visit<'tcx>(
+        tcx: TyCtxt<'tcx>, param: Local, ty: Ty<'tcx>, path: &mut Vec<usize>,
+        deref: bool, allow_tables: bool, out: &mut ParameterData,
+    ) -> Result<()> {
         if let Some(kernel) = kernel_ty(ty) {
-            out.push((path.clone(), kernel));
-            return Ok(());
+            out.leaves.push(Leaf { param, deref, fields: path.clone(), ty: kernel, feature: None });
+        } else if let Some(element) = array_table(tcx, ty, allow_tables)? {
+            out.tables.push(Table { param, element, array: Some(path.clone()) });
+        } else {
+            // SIMD lanes cannot be named by host field projections. A table
+            // borrow also requires alignment, which packed fields may lack.
+            if matches!(ty.kind(), ty::Adt(adt, _) if adt.repr().simd() || (allow_tables && adt.repr().packed())) {
+                return Err(format!("cannot project fields of `{ty}`"));
+            }
+            for (index, field) in fields_of(tcx, ty)?.into_iter().enumerate() {
+                path.push(index);
+                visit(tcx, param, field, path, deref, allow_tables, out)?;
+                path.pop();
+            }
         }
-        // A vector's lanes can't be named by field projections on the CPU side.
-        if matches!(ty.kind(), ty::Adt(adt, _) if adt.repr().simd()) {
-            return Err(format!("is the SIMD vector `{ty}`"));
-        }
-        for (index, field) in fields_of(tcx, ty)?.into_iter().enumerate() {
-            path.push(index);
-            walk(tcx, field, path, out)?;
-            path.pop();
-        }
-        if out.len() > MAX_LEAVES {
-            return Err(format!("holds more than {MAX_LEAVES} numbers"));
+        if out.leaves.len() + out.tables.len() > MAX_LEAVES {
+            return Err(format!("holds more than {MAX_LEAVES} kernel arguments"));
         }
         Ok(())
+    }
+
+    fn array_table<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, allow: bool) -> Result<Option<KTy>> {
+        if allow {
+            if let ty::Array(element, len) = ty.kind() {
+                if array_len(tcx, *len)? > 1 {
+                    return Ok(kernel_ty(*element).filter(|&element| element != KTy::Bool));
+                }
+            }
+        }
+        Ok(None)
     }
     let (deref, ty) = match ty.kind() {
         ty::Ref(_, inner, ty::Mutability::Not) => (true, *inner),
         ty::Ref(..) => return Err("is a mutable reference".into()),
         _ => (false, ty),
     };
-    let mut found = Vec::new();
-    walk(tcx, ty, &mut Vec::new(), &mut found)?;
-    Ok(found.into_iter().map(|(fields, ty)| Leaf { param, deref, fields, ty, feature: None }).collect())
+    let collect = |tables| {
+        if tables && !ty.is_freeze(tcx, TypingEnv::fully_monomorphized()) {
+            return Err("contains interior mutability".into());
+        }
+        let mut out = ParameterData::default();
+        visit(tcx, param, ty, &mut Vec::new(), deref, tables, &mut out)?;
+        Ok(out)
+    };
+    collect(false).or_else(|reason| if deref || host_local { collect(true) } else { Err(reason) })
 }
 
 /// A slice parameter a map iterates, and where the numbers of its element

@@ -41,7 +41,7 @@ mod types;
 mod x86;
 
 pub(crate) use intrinsics::intrinsic;
-pub(crate) use types::{fields_of, leaves, slice, slice_element, Feature, Leaf, Slice};
+pub(crate) use types::{fields_of, parameter_data, slice, slice_element, Feature, Leaf, ParameterData, Slice, Table};
 
 use cuprite_kernel::{
     builder::Builder, BinOp as KBinOp, BlockId, Const, Function, Local as KLocal,
@@ -115,9 +115,10 @@ pub(crate) struct Loop<'a, 'tcx> {
     /// The input slices `lane` reads, in order.
     pub(crate) inputs: &'a [Slice],
     /// The read-only slices the code indexes, and their element types.
-    pub(crate) tables: &'a [(Local, KTy)],
+    pub(crate) tables: &'a [Table],
     /// The numbers the kernel receives from the other parameters.
     pub(crate) leaves: &'a [Leaf],
+    pub(crate) setup_result: Option<Local>,
     /// Parameters only the iterator may use: the slices.
     pub(crate) opaque: &'a [Local],
     /// The calls that build the iterator, which the kernel skips.
@@ -175,8 +176,8 @@ pub(crate) struct Translated {
 }
 
 /// Translates the code before the loop and the loop body. The element
-/// function computes the setup again for each element, which is pure and
-/// usually folds away, then runs one iteration.
+/// function receives any host-initialized table and computes the remaining
+/// setup for each element, then runs one iteration.
 pub(crate) fn translate<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -238,12 +239,7 @@ pub(crate) fn translate<'tcx>(
         elements.insert(slice.param, tree);
     }
     translator.elements = results.iter().copied().collect();
-    // The tables, as their address and length.
-    for (&(local, element), pair) in shape.tables.iter().zip(table_params.as_chunks::<2>().0) {
-        let slice = Slot::Slice { pointer: pair[0], len: pair[1], element };
-        slots.insert(local, Slot::Ref(Box::new(slice)));
-    }
-    translator.bind_scalar_parameters(body, shape.leaves, leaf_params, &mut slots)?;
+    translator.bind_parameters(body, shape, table_params, leaf_params, &mut slots)?;
     let item = lane_slot(shape.lane, &elements, &mut translator.b);
     if let Iteration::For { option, .. } = &shape.iteration {
         slots.insert(option.local, Slot::Some(Box::new(item.clone())));
@@ -398,7 +394,7 @@ fn is_ref(ty: Ty<'_>) -> bool {
 
 /// Whether `local` is assigned at most once in `body` and never borrowed
 /// mutably, so its value can't change after it is set.
-fn never_reassigned(body: &Body<'_>, local: Local) -> bool {
+pub(crate) fn never_reassigned(body: &Body<'_>, local: Local) -> bool {
     let mut assignments = 0;
     for data in body.basic_blocks.iter() {
         for statement in &data.statements {
@@ -474,47 +470,59 @@ impl<'tcx> Translator<'tcx> {
         }
     }
 
-    /// Rebuild plain-data parameters in MIR argument order, including parameters with no fields.
-    fn bind_scalar_parameters(
-        &mut self,
-        body: &Body<'tcx>,
-        leaves: &[Leaf],
-        arguments: &[KLocal],
-        slots: &mut HashMap<Local, Slot>,
+    /// Rebuild each input from its scalar arguments and read-only table views.
+    /// A table occupies one slot regardless of the number of elements.
+    fn bind_parameters(
+        &mut self, body: &Body<'tcx>, shape: &Loop<'_, 'tcx>, table_args: &[KLocal],
+        scalar_args: &[KLocal], slots: &mut HashMap<Local, Slot>,
     ) -> Result<()> {
-        let mut by_param: HashMap<Local, Vec<(&Leaf, KLocal)>> = HashMap::new();
-        for (leaf, &argument) in leaves.iter().zip(arguments) {
-            if let Some(feature) = leaf.feature {
-                self.features.push((feature, argument));
+        let mut fields: HashMap<Local, HashMap<&[usize], Slot>> = HashMap::new();
+        for (table, &[pointer, len]) in shape.tables.iter().zip(table_args.as_chunks::<2>().0) {
+            let slice = Slot::Slice { pointer, len, element: table.element };
+            if let Some(path) = &table.array {
+                fields.entry(table.param).or_default().insert(path, slice);
             } else {
-                by_param.entry(leaf.param).or_default().push((leaf, argument));
+                slots.insert(table.param, Slot::Ref(Box::new(slice)));
             }
         }
-
-        for param in (2..=body.arg_count).map(Local::from_usize) {
+        for (leaf, &argument) in shape.leaves.iter().zip(scalar_args) {
+            if let Some(feature) = leaf.feature {
+                self.features.push((feature, argument));
+                continue;
+            }
+            let scalar = if leaf.ty == KTy::Bool {
+                self.b.binary(KBinOp::Ne, argument, Const::int(KTy::U32, 0))
+            } else if leaf.ty != leaf.passed() {
+                self.b.cast(argument, leaf.ty)
+            } else {
+                self.b.copy(argument)
+            };
+            fields.entry(leaf.param).or_default().insert(&leaf.fields, Slot::Scalar(scalar));
+        }
+        for param in (2..=body.arg_count).map(Local::from_usize).chain(shape.setup_result) {
             if slots.contains_key(&param) {
                 continue;
             }
             let ty = body.local_decls[param].ty;
-            let value_type = match ty.kind() {
-                ty::Ref(_, inner, _) => *inner,
-                _ => ty,
-            };
-            let value = self.fresh(value_type)?;
-            for (leaf, argument) in by_param.remove(&param).unwrap_or_default() {
-                let scalar = if leaf.ty == KTy::Bool {
-                    KRvalue::Binary(KBinOp::Ne, argument.into(), Const::int(KTy::U32, 0).into())
-                } else if leaf.ty != leaf.passed() {
-                    KRvalue::Cast(argument.into(), leaf.ty)
-                } else {
-                    KRvalue::Use(argument.into())
-                };
-                self.b.set(value.scalar_at(&leaf.fields), scalar);
-            }
-            let slot = if is_ref(ty) { Slot::Ref(Box::new(value)) } else { value };
-            slots.insert(param, slot);
+            let value_type = match ty.kind() { ty::Ref(_, inner, _) => *inner, _ => ty };
+            let mut parts = fields.remove(&param).unwrap_or_default();
+            let value = self.parameter_value(value_type, &mut Vec::new(), &mut parts)?;
+            slots.insert(param, if is_ref(ty) { Slot::Ref(Box::new(value)) } else { value });
         }
         Ok(())
+    }
+
+    fn parameter_value(&self, ty: Ty<'tcx>, path: &mut Vec<usize>, parts: &mut HashMap<&[usize], Slot>) -> Result<Slot> {
+        if let Some(slot) = parts.remove(path.as_slice()) {
+            return Ok(slot);
+        }
+        let mut fields = Vec::new();
+        for (index, field) in self.fields(ty)?.into_iter().enumerate() {
+            path.push(index);
+            fields.push(self.parameter_value(field, path, parts)?);
+            path.pop();
+        }
+        Ok(if fields.is_empty() { Slot::Unit } else { Slot::Fields(fields) })
     }
 
     fn typing_env(&self) -> TypingEnv<'tcx> {
@@ -673,7 +681,8 @@ impl<'tcx> Translator<'tcx> {
             }
             TerminatorKind::Call { func, args, destination, target: Some(target), .. } => {
                 // Calls that build the loop's iterator are skipped.
-                if !frame.loop_rules.as_ref().is_some_and(|rules| rules.shape.chain.contains(&block)) {
+                if !frame.loop_rules.as_ref().is_some_and(|rules| rules.shape.chain.contains(&block)
+                    || (block == START_BLOCK && rules.shape.setup_result.is_some())) {
                     self.call(frame, func, args, destination)?;
                 }
                 let target = self.target(frame, block, *target)?;

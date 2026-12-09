@@ -333,5 +333,19 @@ fn main() {
         }));
     }
 
+    // The same constructor runs once on success, on fallback after earlier
+    // elements have been written, on empty input, and when setup itself panics.
+    for (input, seed) in [(&[256, 1][..], 7), (&[1, 257][..], 7), (&[][..], 11), (&[][..], 0)] {
+        let before = probes::table_builds();
+        count(check("built lookup", input, |v| probes::built_lookup(v, seed), |v| {
+            assert!(seed != 0, "zero seed");
+            let table: [u32; 257] = std::array::from_fn(|i| (i as u32).wrapping_mul(seed));
+            for x in v {
+                *x = table[*x as usize];
+            }
+        }));
+        assert_eq!(probes::table_builds() - before, 1);
+    }
+
     println!("{} outcomes match ({passed} returned, {panicked} panicked)", passed + panicked);
 }

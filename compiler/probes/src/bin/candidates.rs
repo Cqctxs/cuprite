@@ -1248,6 +1248,53 @@ fn indexed_maps() -> usize {
     4 * LENGTHS.len()
 }
 
+fn perlin_maps() -> usize {
+    use noise::{NoiseFn, Perlin};
+    let cases = [(0, 0, 0.0), (1, 1, -0.0), (255, 17, 0.125), (256, 19, -0.375), (257, 300, 0.037), (4097, 31, -1.125)];
+    for seed in [0, 7, u32::MAX] {
+        let generator = Perlin::new(seed);
+        for (len, width, scale) in cases {
+            let mut values = vec![f32::NAN; len];
+            probes::noise_grid_prepared(&mut values, width, scale, &generator);
+            for (y, row) in values.chunks(width.max(1)).enumerate() {
+                for (x, &value) in row.iter().enumerate() {
+                    let expected = generator.get([x as f64 * scale, y as f64 * scale]) as f32;
+                    assert_eq!(value.to_bits(), expected.to_bits(), "seed {seed}, ({x}, {y}), scale {scale}");
+                }
+            }
+            if seed == 7 {
+                let expected: Vec<_> = values.iter().map(|v| v.to_bits()).collect();
+                for grid in [probes::noise_grid, probes::noise_grid_rayon] {
+                    values.fill(f32::NAN);
+                    grid(&mut values, width, scale);
+                    assert!(values.iter().map(|v| v.to_bits()).eq(expected.iter().copied()));
+                }
+                for (i, value) in values.iter_mut().enumerate() {
+                    *value = (i as f32 - 128.0) * 0.375;
+                }
+                let expected: Vec<_> = values.iter().map(|&x| (generator.get([f64::from(x), scale]) as f32).to_bits()).collect();
+                probes::noise_row(&mut values, scale);
+                assert!(values.iter().map(|v| v.to_bits()).eq(expected));
+            }
+        }
+    }
+    6 * cases.len()
+}
+
+fn nested_lookup() {
+    let tables = probes::LookupTables {
+        bytes: std::array::from_fn(|i| (i * 43) as u8),
+        weights: (std::array::from_fn(|i| (i as u32) << 24), 0xfedc),
+    };
+    let offsets: Vec<u32> = (1..=129).map(|i| i * 77).collect();
+    let mut values: Vec<u32> = (0..387).collect();
+    probes::nested_lookup(&mut values, &tables, &offsets);
+    for (i, &value) in values.iter().enumerate() {
+        let j = i % 129;
+        assert_eq!(value, ((j as u32) << 24) ^ ((128 - j) * 43 % 256) as u32 ^ 0xfedc ^ ((j as u32 + 1) * 77));
+    }
+}
+
 fn main() {
     let mut state = 0x9E37_79B9_7F4A_7C15;
     let mut checked = 0;
@@ -1281,5 +1328,8 @@ fn main() {
     }
     checked += general_cases(&mut state);
     checked += indexed_maps();
+    checked += perlin_maps();
+    nested_lookup();
+    checked += 1;
     println!("{checked} cases match");
 }

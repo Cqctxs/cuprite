@@ -39,7 +39,7 @@ use std::{
     sync::Mutex,
 };
 
-use cuprite_kernel::{Function, Ty as KTy};
+use cuprite_kernel::Function;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_hir::def::DefKind;
 use rustc_middle::{
@@ -53,7 +53,8 @@ use rustc_span::def_id::{LocalDefId, LOCAL_CRATE};
 
 use crate::{
     replace::Passes,
-    translate::{self, Lane, Leaf, Slice},
+    setup::{self, Setup},
+    translate::{self, Lane, Leaf, Slice, Table},
 };
 
 /// A map's parameters.
@@ -66,6 +67,8 @@ struct Params {
     slices: HashMap<Local, Slice>,
     /// The numbers in every other parameter.
     leaves: Vec<Leaf>,
+    tables: Vec<Table>,
+    setup: Option<Setup>,
 }
 
 /// The slice parameter.
@@ -89,9 +92,11 @@ pub(crate) struct Map {
     /// Read-only slice parameters zipped with the slice.
     pub(crate) inputs: Vec<Slice>,
     /// Read-only slice parameters the code indexes, and their element types.
-    pub(crate) tables: Vec<(Local, KTy)>,
+    pub(crate) tables: Vec<Table>,
     /// Numbers read from the function's other parameters, in order.
     pub(crate) scalars: Vec<Leaf>,
+    /// The optimized MIR local initialized before dispatch, if any.
+    pub(crate) setup_result: Option<Local>,
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +181,20 @@ pub(crate) fn record<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, body: &Body<'t
 /// The lock is released meanwhile: translation requests other functions'
 /// optimized MIR, which asks for their verdicts.
 pub(crate) fn verdict(tcx: TyCtxt<'_>, def_id: LocalDefId) -> Option<Verdict> {
+    if needs_optimized(tcx, def_id) {
+        // The provider matches the leading call against the optimized body
+        // and records the verdict, including in report-only builds.
+        let _ = tcx.optimized_mir(def_id);
+    }
+    recognize(tcx, def_id, None)
+}
+
+pub(crate) fn needs_optimized(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
+    tcx.generics_of(def_id).count() == 0 && matches!(RECORDED.lock().unwrap().as_ref().and_then(|map| map.get(&def_id)),
+        Some(Recorded::Saved(saved)) if setup::result(saved.get(tcx)).is_some())
+}
+
+pub(crate) fn recognize<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, optimized: Option<&Body<'tcx>>) -> Option<Verdict> {
     let saved = {
         let mut recorded = RECORDED.lock().unwrap();
         let entry = recorded.as_mut()?.get_mut(&def_id)?;
@@ -188,9 +207,10 @@ pub(crate) fn verdict(tcx: TyCtxt<'_>, def_id: LocalDefId) -> Option<Verdict> {
             },
         }
     };
-    let verdict = Recognizer::new(tcx, def_id, saved.get(tcx))
-        .recognize()
-        .unwrap_or_else(Verdict::Rejected);
+    let body = saved.get(tcx);
+    let recognizer = Recognizer::new(tcx, def_id, body);
+    let setup = optimized.filter(|_| tcx.generics_of(def_id).count() == 0).and_then(|after| setup::match_call(tcx, body, after));
+    let verdict = recognizer.recognize(setup).unwrap_or_else(Verdict::Rejected);
     RECORDED
         .lock()
         .unwrap()
@@ -256,14 +276,20 @@ fn describe_map(tcx: TyCtxt<'_>, def_id: LocalDefId, map: &Map) -> String {
         text += &format!(" zipped with {}", names(map.inputs.iter().map(|slice| slice.param).collect()));
     }
     if !map.tables.is_empty() {
-        text += &format!(" indexing {}", names(map.tables.iter().map(|&(local, _)| local).collect()));
+        let tables: Vec<_> = map.tables.iter().map(|table| table.param).filter(|local| Some(*local) != map.setup_result).collect();
+        if !tables.is_empty() {
+            text += &format!(" indexing {}", names(tables));
+        }
     }
-    let read: Vec<Local> = map.scalars.iter().filter(|leaf| leaf.feature.is_none()).map(|leaf| leaf.param).collect();
+    let read: Vec<Local> = map.scalars.iter().filter(|leaf| leaf.feature.is_none() && Some(leaf.param) != map.setup_result).map(|leaf| leaf.param).collect();
     if !read.is_empty() {
         text += &format!(" reading {}", names(read));
     }
     if map.scalars.iter().any(|leaf| leaf.feature.is_some()) {
         text += " with the host's CPU features";
+    }
+    if map.setup_result.is_some() {
+        text += " with host-initialized tables";
     }
     text
 }
@@ -370,19 +396,28 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
         Self { tcx, def_id, body }
     }
 
-    fn recognize(&self) -> Result<Verdict> {
+    fn recognize(&self, setup: Option<(Setup, translate::ParameterData)>) -> Result<Verdict> {
         // A loop over a range that calls maps repeats them; a range loop
         // inside a loop over the slice is part of that loop's body.
         if self.counts_passes() && !self.iterates_slice() {
             self.recognize_region()
+        } else if let Some(setup) = setup {
+            // A table used as a whole value can still work in the original
+            // scalar representation. Preserve that path if the table view fails.
+            self.recognize_map(Some(setup)).or_else(|reason| self.recognize_map(None).map_err(|_| reason)).map(Verdict::Candidate)
         } else {
-            Ok(Verdict::Candidate(self.recognize_map()?))
+            self.recognize_map(None).map(Verdict::Candidate)
         }
     }
 
     /// A map: a `for` loop over the slice, or a `for_each` call on it.
-    fn recognize_map(&self) -> Result<Map> {
-        let params = self.check_signature(false)?;
+    fn recognize_map(&self, setup: Option<(Setup, translate::ParameterData)>) -> Result<Map> {
+        let mut params = self.check_signature(false)?;
+        if let Some((setup, data)) = setup {
+            params.setup = Some(setup);
+            params.leaves.extend(data.leaves);
+            params.tables.extend(data.tables);
+        }
         self.check_parameters_unchanged()?;
         let calls = self.check_effects(false)?;
         let has_next = calls.iter().any(|(_, known)| *known == Known::Next);
@@ -396,7 +431,7 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
         let iteration = translate::Iteration::For { option: header.option, start: header.some, is_header: &is_header };
         let translated = self.translate_map(&params, &traced, iteration)?;
         self.check_rest(&calls, &translated.blocks, &traced.chain, &header)?;
-        self.finish_map(traced, translated)
+        self.finish_map(traced, translated, params.setup)
     }
 
     /// `iterator.for_each(function)`: the iteration calls `function` with
@@ -435,7 +470,7 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
             }
         }
         self.check_exit(*after)?;
-        self.finish_map(traced, translated)
+        self.finish_map(traced, translated, params.setup)
     }
 
     fn not_slice() -> String {
@@ -470,7 +505,7 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
         lane.inputs(&mut input_locals);
         let inputs: Vec<Slice> = input_locals.iter().map(|local| params.slices[local].clone()).collect();
         // The other slices can be indexed, with bounds checks.
-        let mut tables = Vec::new();
+        let mut tables = params.tables.clone();
         for (&local, slice) in params.slices.iter().filter(|(local, _)| !input_locals.contains(local)) {
             let Some(element) = slice.layout.as_number() else {
                 return Err(format!(
@@ -479,9 +514,9 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
                     translate::slice_element(self.body.local_decls[local].ty).expect("a slice parameter")
                 ));
             };
-            tables.push((local, element));
+            tables.push(Table { param: local, element, array: None });
         }
-        tables.sort_by_key(|&(local, _)| local);
+        tables.sort_by_key(|table| table.param);
         let opaque: Vec<Local> = output_locals.iter().chain(&input_locals).copied().collect();
         Ok(Traced { lane, chain, plumbing, outputs, inputs, tables, opaque })
     }
@@ -504,6 +539,7 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
                 inputs: &traced.inputs,
                 tables: &traced.tables,
                 leaves: &leaves,
+                setup_result: params.setup.map(|setup| setup.built),
                 opaque: &traced.opaque,
                 chain: &traced.chain,
                 plumbing: &traced.plumbing,
@@ -523,11 +559,21 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
         Err("tests different CPU features each time it is translated".into())
     }
 
-    fn finish_map(&self, traced: Traced, translated: translate::Translated) -> Result<Map> {
+    fn finish_map(&self, mut traced: Traced, mut translated: translate::Translated, setup: Option<Setup>) -> Result<Map> {
         if !translated.stores {
             return Err("does not change the slice".into());
         }
+        if let Some(setup) = setup {
+            for param in traced.tables.iter_mut().map(|t| &mut t.param)
+                .chain(translated.leaves.iter_mut().filter(|leaf| leaf.feature.is_none()).map(|leaf| &mut leaf.param))
+            {
+                if *param == setup.built {
+                    *param = setup.optimized;
+                }
+            }
+        }
         Ok(Map {
+            setup_result: setup.map(|setup| setup.optimized),
             outputs: traced.outputs,
             function: translated.function,
             inputs: traced.inputs,
@@ -716,7 +762,7 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
                 return Err(format!("takes `{count}` as its pass count, not `u32`"));
             }
         }
-        let mut found = Params { first, outputs: HashMap::new(), slices: HashMap::new(), leaves: Vec::new() };
+        let mut found = Params { first, outputs: HashMap::new(), slices: HashMap::new(), leaves: Vec::new(), tables: Vec::new(), setup: None };
         if !counted {
             for local in (2..=params).map(Local::from_usize) {
                 let ty = self.body.local_decls[local].ty;
@@ -729,8 +775,9 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
                     };
                     continue;
                 }
-                let leaves = translate::leaves(self.tcx, local, ty).map_err(|_| cannot())?;
-                found.leaves.extend(leaves);
+                let data = translate::parameter_data(self.tcx, local, ty, false).map_err(|_| cannot())?;
+                found.leaves.extend(data.leaves);
+                found.tables.extend(data.tables);
             }
         }
         let output = self.body.local_decls[RETURN_PLACE].ty;
@@ -1311,7 +1358,7 @@ struct Traced {
     /// The input slices the iterator zips with, in order.
     inputs: Vec<Slice>,
     /// The other slices, which the code may index.
-    tables: Vec<(Local, KTy)>,
+    tables: Vec<Table>,
     /// The slices only the iterator may use.
     opaque: Vec<Local>,
 }

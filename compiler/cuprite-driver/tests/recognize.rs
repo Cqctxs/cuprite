@@ -71,7 +71,15 @@ const COMMON: &[(&str, &str)] = &[
     ("struct_three", "candidate: map over `[u32]` also writing `b`, `c`"),
     ("struct_tuples", "candidate: map over `[(u32, f32)]`"),
     ("struct_unused_output", "rejected: takes `other` as a `&mut` slice without iterating it alongside the first"),
+    ("noise_grid_prepared", "candidate: map over `[f32]` indexing `perlin` reading `width`, `scale`, `perlin`"),
+    ("noise_grid", "candidate: map over `[f32]` reading `width`, `scale` with host-initialized tables"),
+    ("noise_grid_rayon", "candidate: map over `[f32]` reading `width`, `scale` with host-initialized tables"),
+    ("noise_row", "candidate: map over `[f32]` reading `y` with host-initialized tables"),
+    ("build_table", "rejected: takes `u32`, not a `&mut` slice"),
+    ("table_builds", "rejected: takes no parameters; the first must be a `&mut` slice"),
+    ("built_lookup", "candidate: map over `[u32]` reading `seed` with host-initialized tables"),
     ("noise_fbm", "rejected: takes `&noise::Fbm<noise::Perlin>` as `fbm`, which a kernel can't take"),
+    ("nested_lookup", "candidate: map over `[u32]` indexing `tables`, `offsets` reading `tables`"),
     ("bf16_round_trip", "candidate: map over `[f32]`"),
     ("clamp_unit", "rejected: takes `&mut f32`, not a `&mut` slice"),
     ("each_affine", "candidate: map over `[u32]`"),
@@ -260,8 +268,6 @@ const COMMON: &[(&str, &str)] = &[
     ("xxh3_keys", "rejected: calls `xxhash_rust::xxh3::xxh3_64`, which makes a function pointer (`for<'a, 'b> fn(&'a [u8], u64, &'b [u8]) -> u64`)"),
 ];
 
-const PERLIN_SETUP_DEBUG: &str = "rejected: calls `noise::Perlin::new`, which calls `noise::permutationtable::PermutationTable::new`, which calls `<rand_xorshift::XorShiftRng as rand_core::SeedableRng>::from_seed`, which calls `rand_core::le::read_u32_into`, which calls `core::slice::<impl [u8]>::chunks_exact`, which calls `core::slice::<impl [u8]>::split_at_unchecked`, which converts a pointer to `*mut ()`";
-const PERLIN_SETUP_RELEASE: &str = "rejected: calls `noise::Perlin::new`, which calls `noise::permutationtable::PermutationTable::new`, which calls `<rand_xorshift::XorShiftRng as rand_core::SeedableRng>::from_seed`, which calls `rand_core::le::read_u32_into`, which calls `core::slice::<impl [u8]>::chunks_exact`, which calls `core::slice::<impl [u8]>::split_at_unchecked`, which takes a slice of an array at a position known only at run time";
 
 /// rustc inlines differently in debug and release builds, which changes
 /// where some refusals are found.
@@ -269,9 +275,6 @@ const DEBUG: &[(&str, &str)] = &[
     ("ptr_split", "rejected: calls `core::slice::<impl [u32]>::split_at`, which calls `core::slice::<impl [u32]>::split_at_unchecked`, which converts a pointer to `*mut ()`"),
     ("xxh32_keys", "rejected: calls `xxhash_rust::xxh32::xxh32`, which chooses between references at run time"),
     ("xxh64_keys", "rejected: calls `xxhash_rust::xxh64::xxh64`, which chooses between references at run time"),
-    ("noise_grid", PERLIN_SETUP_DEBUG),
-    ("noise_grid_rayon", PERLIN_SETUP_DEBUG),
-    ("noise_row", PERLIN_SETUP_DEBUG),
     ("union_zeroed", "rejected: calls `std::mem::zeroed::<(u32, f32)>`, which calls `std::ptr::write_bytes::precondition_check`, which calls `std::ptr::const_ptr::<impl *const ()>::is_aligned_to`, which reinterprets bits as `usize` (a transmute)"),
     ("sr_div_rem", "candidate: map over `[u64]` reading `divisor`"),
     ("half_decode", "rejected: calls `<{closure} as std::ops::FnMut<((&mut f32, &u16),)>>::call_mut`, which calls `half::f16::to_f32`, which calls `half::binary16::arch::f16_to_f32`, which calls `half::binary16::arch::x86::f16_to_f32_x86_f16c`, which calls `std::arch::x86_64::_mm_cvtph_ps`, which uses `f16`, a number the kernel doesn't have"),
@@ -289,9 +292,6 @@ const DEBUG: &[(&str, &str)] = &[
 ];
 const RELEASE: &[(&str, &str)] = &[
     ("ptr_split", "candidate: map over `[u32]`"),
-    ("noise_grid", PERLIN_SETUP_RELEASE),
-    ("noise_grid_rayon", PERLIN_SETUP_RELEASE),
-    ("noise_row", PERLIN_SETUP_RELEASE),
     ("union_zeroed", "candidate: map over `[u32]`"),
     ("sr_div_rem", "candidate: map over `[u64]` reading `divisor`"),
     ("xxh32_keys", "rejected: calls `xxhash_rust::xxh32::xxh32`, which converts a pointer to `*const std::ptr::Unaligned<u32>`"),
@@ -390,7 +390,7 @@ fn checks(name: &'static str, release: bool) -> std::path::PathBuf {
 const FAILED_CHECK: &str = "-> cpu (a check failed on the GPU)";
 
 /// Runtime calls the checks program makes.
-const CHECK_CALLS: usize = 41;
+const CHECK_CALLS: usize = 44;
 
 /// Calls whose checks pass keep the GPU's results; calls where one fails
 /// fall back to the CPU, which panics with the same message and leaves the
@@ -407,12 +407,13 @@ const CHECK_CALLS: usize = 41;
     ignore = "needs an NVIDIA GPU; enable the gpu-tests feature"
 )]
 fn failed_checks_on_the_gpu_behave_like_the_cpu() {
-    for (name, release, failed) in [("checks-debug", false, 19), ("checks-release", true, 16)] {
+    for (name, release, failed) in [("checks-debug", false, 20), ("checks-release", true, 17)] {
         let trace = run(&checks(name, release), true, &[]);
         let calls = trace.lines().filter(|line| line.starts_with("cuprite: ")).count();
         assert_eq!(calls, CHECK_CALLS, "{name}:\n{trace}");
         assert_eq!(trace.matches(FAILED_CHECK).count(), failed, "{name}:\n{trace}");
-        assert_eq!(trace.matches("-> gpu").count(), CHECK_CALLS - failed, "{name}:\n{trace}");
+        assert_eq!(trace.matches("-> cpu (no work)").count(), 1, "{name}:\n{trace}");
+        assert_eq!(trace.matches("-> gpu").count(), CHECK_CALLS - failed - 1, "{name}:\n{trace}");
     }
 }
 
@@ -421,7 +422,7 @@ fn failed_checks_on_the_gpu_behave_like_the_cpu() {
 #[test]
 fn checks_match_the_cpu_when_the_runtime_declines() {
     let trace = run(&checks("checks-cpu", true), false, &[]);
-    assert!(trace.lines().all(|line| line.ends_with(NO_PROFILE)), "{trace}");
+    assert!(trace.lines().all(|line| line.ends_with(NO_PROFILE) || line.ends_with("-> cpu (no work)")), "{trace}");
 }
 
 fn differential(name: &'static str) -> std::path::PathBuf {
@@ -509,8 +510,14 @@ fn rewritten_candidates_match_the_cpu_on_the_gpu() {
         + 14 * non_empty
         + 11 * non_empty
         + 12 * non_empty
-        + 3 * non_empty + with_work; // indexed grids at three widths and the shorter parallel zip
+        + 3 * non_empty + with_work // indexed grids at three widths and the shorter parallel zip
+        + 6 * 5 + 1; // prepared generators, constructor maps, and the nested lookup
     assert_eq!(trace.matches("-> gpu").count(), gpu_calls, "{trace}");
+    for (function, expected) in [("noise_grid_prepared", 15), ("noise_grid", 5), ("noise_grid_rayon", 5), ("noise_row", 5)] {
+        let prefix = format!("cuprite: cuprite_probes::{function} ");
+        let launches = trace.lines().filter(|line| line.starts_with(&prefix) && line.ends_with("-> gpu")).count();
+        assert_eq!(launches, expected, "{function}");
+    }
     for (passes, functions) in REGIONS {
         let calls = trace.matches(&format!("passes={passes} -> gpu")).count();
         assert_eq!(calls, functions * non_empty, "{passes} passes");

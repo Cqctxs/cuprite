@@ -38,6 +38,7 @@ mod census;
 mod coverage;
 mod dump;
 mod replace;
+mod setup;
 mod translate;
 
 use std::{

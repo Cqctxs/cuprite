@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! CUPRITE_GPU=0 general_demo    # the CPU bodies
-//! CUPRITE_GPU=1 general_demo    # the generated kernels
+//! CUPRITE_GPU=1 general_demo 8388608    # request GPU execution at a smaller size
 //! ```
 //!
 //! Each map runs once to warm up (the GPU's first call also starts CUDA
@@ -26,8 +26,9 @@ fn best(mut call: impl FnMut()) -> f64 {
 }
 
 fn main() {
-    let len = 1 << 24;
-    let starts: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761) >> 8).collect();
+    let count: u32 = std::env::args().nth(1).map_or(1 << 24, |arg| arg.parse().expect("element count must fit in u32"));
+    let len = count as usize;
+    let starts: Vec<u32> = (0..count).map(|i| i.wrapping_mul(2_654_435_761) >> 8).collect();
     let mut steps = starts.clone();
     let collatz = best(|| {
         steps.copy_from_slice(&starts);

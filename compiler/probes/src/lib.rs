@@ -1822,11 +1822,54 @@ pub fn noise_row(values: &mut [f32], y: f64) {
     }
 }
 
+/// Sample a grid with a seeded generator shared across calls.
+pub fn noise_grid_prepared(values: &mut [f32], width: usize, scale: f64, perlin: &noise::Perlin) {
+    use noise::NoiseFn;
+    for (i, value) in values.iter_mut().enumerate() {
+        let (x, y) = (i % width, i / width);
+        *value = perlin.get([x as f64 * scale, y as f64 * scale]) as f32;
+    }
+}
+
 /// Fractal noise from a generator the caller built.
 pub fn noise_fbm(values: &mut [f64], fbm: &noise::Fbm<noise::Perlin>) {
     use noise::NoiseFn;
     for value in values {
         *value = fbm.get([*value, 0.5, 0.25]);
+    }
+}
+
+/// Two lookup tables and a scalar, with padding and different element widths.
+pub struct LookupTables {
+    pub bytes: [u8; 129],
+    pub weights: ([u32; 129], u32),
+}
+
+pub fn nested_lookup(values: &mut [u32], tables: &LookupTables, offsets: &[u32]) {
+    for value in values {
+        let index = *value as usize % 129;
+        *value = tables.weights.0[index] ^ u32::from(tables.bytes[128 - index]) ^ tables.weights.1 ^ offsets[index];
+    }
+}
+
+static TABLE_BUILDS: AtomicU32 = AtomicU32::new(0);
+
+pub fn table_builds() -> u32 {
+    TABLE_BUILDS.load(Ordering::Relaxed)
+}
+
+#[inline(never)]
+fn build_table(seed: u32) -> [u32; 257] {
+    TABLE_BUILDS.fetch_add(1, Ordering::Relaxed);
+    assert!(seed != 0, "zero seed");
+    std::array::from_fn(|i| (i as u32).wrapping_mul(seed))
+}
+
+/// The setup has an observable effect, even on an empty map or CPU fallback.
+pub fn built_lookup(values: &mut [u32], seed: u32) {
+    let table = build_table(seed);
+    for value in values {
+        *value = table[*value as usize];
     }
 }
 
