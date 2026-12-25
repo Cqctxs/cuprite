@@ -25,3 +25,4 @@ rustc-ice-*.txt
 
 *.md
 !/README.md
+!/BENCHMARKS.md
