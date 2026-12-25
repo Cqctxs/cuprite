@@ -173,17 +173,24 @@ impl<'a, B: MemoryBackend> JobCore<'a, B> {
     // only says a copy from pageable memory "might be synchronous", so it
     // could otherwise still be reading after a failed job releases the borrow.
 
+    fn stage_upload(&mut self, data: &[u8]) -> Result<Vec<u8>, MemoryError> {
+        let mut staging = self.manager.take_staging(data.len())?;
+        staging.clear();
+        staging.extend_from_slice(data);
+        Ok(staging)
+    }
+
     pub(crate) fn input<T: Element>(&mut self, host: &[T]) -> Result<Buffer, MemoryError> {
         let data = bytes(host);
-        let mut staging = self.manager.take_staging(data.len())?;
-        staging.extend_from_slice(data);
+        let staging = self.stage_upload(data)?;
         self.add_storage(Host::Input, staging, data.len(), true)
     }
 
     pub(crate) fn output<T: Element>(&mut self, host: &'a mut [T]) -> Result<Buffer, MemoryError> {
         let host = bytes_mut(host);
         let bytes = host.len();
-        // Downloads land in staging first.
+        // Only newly added bytes need initialization. A successful
+        // download replaces every byte before we can commit it.
         let mut staging = self.manager.take_staging(bytes)?;
         staging.resize(bytes, 0);
         self.add_storage(Host::Output(host), staging, bytes, false)
@@ -192,8 +199,7 @@ impl<'a, B: MemoryBackend> JobCore<'a, B> {
     pub(crate) fn in_out<T: Element>(&mut self, host: &'a mut [T]) -> Result<Buffer, MemoryError> {
         let host = bytes_mut(host);
         let bytes = host.len();
-        let mut staging = self.manager.take_staging(bytes)?;
-        staging.extend_from_slice(host);
+        let staging = self.stage_upload(host)?;
         self.add_storage(Host::InOut(host), staging, bytes, true)
     }
 
@@ -857,6 +863,9 @@ mod tests {
         let mut output = [9u32, 9];
         let mut job = manager.job().unwrap();
         let b = job.output(&mut output).unwrap();
+        // The host staging still holds the previous download. Only the
+        // device buffer is zeroed, and the next download replaces staging.
+        assert_eq!(job.slots[b.index].storage.staging, bytes(&first));
         // Copying a buffer onto itself writes nothing new, so it stays zero.
         copy(&mut job, b, b);
         job.finish().unwrap();

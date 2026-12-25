@@ -370,10 +370,16 @@ fn automatic_rewriting_touches_only_candidates() {
         probes.build(&["build", "--lib"]);
         let accepted = candidates(profile);
         for (function, _) in COMMON.iter().chain(profile) {
-            let rewritten = probes
-                .mir(function, "optimized")
-                .contains("cuprite_runtime::map_slice");
+            let mir = probes.mir(function, "optimized");
+            let rewritten = mir.contains("cuprite_runtime::map_slice");
             assert_eq!(rewritten, accepted.contains(function), "{name}: {function}");
+            match *function {
+                "indexed_grid" | "indexed_zip_rayon" | "noise_grid" | "noise_grid_rayon" | "noise_grid_prepared" => {
+                    assert!(mir.contains(r"\nwrite_only yes\n"), "{name}: {function}");
+                }
+                "noise_row" | "repeat" => assert!(mir.contains(r"\nwrite_only no\n"), "{name}: {function}"),
+                _ => {}
+            }
         }
     }
 }

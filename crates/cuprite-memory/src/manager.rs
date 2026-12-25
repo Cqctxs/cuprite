@@ -240,8 +240,8 @@ impl<B: MemoryBackend> Manager<B> {
         Ok((buffer, true))
     }
 
-    /// Empty staging that can hold `bytes`. Allocation failure is reported
-    /// instead of aborting.
+    /// Staging with room for `bytes`. Keep initialized bytes so a download
+    /// can overwrite them without first clearing the whole host buffer.
     pub(crate) fn take_staging(&mut self, bytes: usize) -> Result<Vec<u8>, MemoryError> {
         let fitting = self
             .staging
@@ -251,9 +251,8 @@ impl<B: MemoryBackend> Manager<B> {
             Some(index) => self.staging.swap_remove(index),
             None => self.staging.pop().unwrap_or_default(),
         };
-        staging.clear();
         staging
-            .try_reserve_exact(bytes)
+            .try_reserve_exact(bytes.saturating_sub(staging.len()))
             .map_err(|error| MemoryError::HostAllocation(error.to_string()))?;
         Ok(staging)
     }

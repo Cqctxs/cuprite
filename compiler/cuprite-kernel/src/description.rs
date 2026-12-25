@@ -3,10 +3,11 @@
 //! entry point and signature, and holds its PTX.
 //!
 //! ```text
-//! cuprite kernel 4
+//! cuprite kernel 5
 //! function cuprite_probes::scale
 //! entry cuprite_probes__scale
 //! outputs f32 16=0:f64,8:f64
+//! write_only no
 //! inputs u8
 //! tables u32
 //! repeated no
@@ -29,7 +30,7 @@
 
 use crate::{layout::Layout, Ty};
 
-const HEADER: &str = "cuprite kernel 4";
+const HEADER: &str = "cuprite kernel 5";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Description {
@@ -39,6 +40,8 @@ pub struct Description {
     /// The slices the kernel writes, element by element, the first being
     /// the one the call passes.
     pub outputs: Vec<Layout>,
+    /// The kernel can start with every output element zeroed.
+    pub write_only: bool,
     /// The read-only slices zipped with the outputs.
     pub inputs: Vec<Layout>,
     /// The element types of the read-only slices the code indexes.
@@ -53,10 +56,11 @@ impl Description {
     pub fn encode(&self) -> String {
         let layouts = |layouts: &[Layout]| layouts.iter().map(Layout::encode).collect::<Vec<_>>().join(" ");
         format!(
-            "{HEADER}\nfunction {}\nentry {}\noutputs {}\ninputs {}\ntables {}\nrepeated {}\nscalars {}\nptx\n{}",
+            "{HEADER}\nfunction {}\nentry {}\noutputs {}\nwrite_only {}\ninputs {}\ntables {}\nrepeated {}\nscalars {}\nptx\n{}",
             self.function,
             self.entry,
             layouts(&self.outputs),
+            if self.write_only { "yes" } else { "no" },
             layouts(&self.inputs),
             names(&self.tables),
             if self.repeated { "yes" } else { "no" },
@@ -66,7 +70,7 @@ impl Description {
     }
 
     pub fn decode(text: &str) -> Result<Description, String> {
-        let mut lines = text.splitn(10, '\n');
+        let mut lines = text.splitn(11, '\n');
         let mut field = |name: &str| -> Result<&str, String> {
             let line = lines.next().ok_or_else(|| format!("no `{name}` line"))?;
             if name == HEADER || name == "ptx" {
@@ -84,6 +88,7 @@ impl Description {
         if outputs.is_empty() {
             return Err("a kernel writes at least one slice".into());
         }
+        let write_only = yes_no("write_only", field("write_only")?)?;
         let inputs = layouts(field("inputs")?)?;
         let tables = field("tables")?
             .split_whitespace()
@@ -92,11 +97,7 @@ impl Description {
                 _ => Err(format!("`{name}` is not a table element type")),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let repeated = match field("repeated")? {
-            "yes" => true,
-            "no" => false,
-            other => return Err(format!("`repeated {other}` is not yes or no")),
-        };
+        let repeated = yes_no("repeated", field("repeated")?)?;
         let scalars = field("scalars")?
             .split_whitespace()
             .map(|name| match Ty::from_name(name) {
@@ -109,7 +110,15 @@ impl Description {
         }
         field("ptx")?;
         let ptx = lines.next().unwrap_or_default().to_owned();
-        Ok(Description { function, entry, outputs, inputs, tables, repeated, scalars, ptx })
+        Ok(Description { function, entry, outputs, write_only, inputs, tables, repeated, scalars, ptx })
+    }
+}
+
+fn yes_no(name: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => Err(format!("`{name} {value}` is not yes or no")),
     }
 }
 
@@ -128,6 +137,7 @@ mod tests {
             outputs: vec![Layout::number(Ty::F32), Layout { size: 16, leaves: vec![(0, Ty::F64), (8, Ty::F64)] }],
             inputs: vec![Layout::number(Ty::U8), Layout::number(Ty::F64)],
             tables: vec![Ty::U32],
+            write_only: false,
             repeated: true,
             scalars: vec![Ty::U32, Ty::F32, Ty::I64],
             ptx: ".version 7.0\n.target sm_70\n".into(),
@@ -141,6 +151,7 @@ mod tests {
         assert_eq!(Description::decode(&description.encode()).unwrap(), description);
         let plain = Description {
             outputs: vec![Layout::number(Ty::I16)],
+            write_only: true,
             repeated: false,
             inputs: Vec::new(),
             tables: Vec::new(),
@@ -154,7 +165,8 @@ mod tests {
     fn malformed_descriptions_are_refused() {
         let text = sample().encode();
         for (from, to) in [
-            ("cuprite kernel 4", "cuprite kernel 3"),
+            ("cuprite kernel 5", "cuprite kernel 4"),
+            ("write_only no", "write_only maybe"),
             ("outputs f32", "outputs f16"),
             ("outputs f32 16=0:f64,8:f64", "outputs"),
             ("16=0:f64,8:f64", "16=0:f64"),

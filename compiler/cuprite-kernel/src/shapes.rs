@@ -1,7 +1,65 @@
 //! Kernels for iteration shapes, around element functions translated from
 //! the program.
 
-use crate::{builder::Builder, layout::Layout, BinOp, Const, Function, Invalid, Kernel, Local, Operand, Rvalue, Special, Ty};
+use std::collections::HashSet;
+
+use crate::{
+    builder::Builder, layout::Layout, rvalue_operands, BinOp, BlockId, Const, Function, Invalid, Kernel,
+    Local, Operand, Rvalue, Special, Statement, Terminator, Ty,
+};
+
+/// Can the first stage of a map start with zeroed outputs? The first
+/// parameters are the old values, one per result. Translation copies them
+/// into mutable locals even when the loop immediately overwrites them.
+/// Follow those copies until overwritten. Any other use, including a check
+/// or a result left unchanged on just one path, requires the upload.
+pub fn writes_only(stage: &Function) -> bool {
+    let blocks = &stage.kernel.blocks;
+    let mut incoming = vec![HashSet::new(); blocks.len()];
+    incoming[0].extend((0..stage.results.len() as u32).map(Local));
+    let mut pending = vec![BlockId(0)];
+    while let Some(id) = pending.pop() {
+        let block = &blocks[id.0 as usize];
+        let mut old = incoming[id.0 as usize].clone();
+        for statement in &block.statements {
+            let Statement::Assign(dest, value) = statement else {
+                // A store through a pointer is outside this proof.
+                return false;
+            };
+            if matches!(value, Rvalue::Use(Operand::Local(src)) if old.contains(src)) {
+                old.insert(*dest);
+            } else {
+                if rvalue_operands(value).iter().any(|op| matches!(op, Operand::Local(l) if old.contains(l))) {
+                    return false;
+                }
+                old.remove(dest);
+            }
+        }
+        // A join (including a loop header) needs another visit whenever
+        // a new path brings in a previously unseen copy.
+        let mut visit = |target: BlockId| {
+            let entry = &mut incoming[target.0 as usize];
+            let before = entry.len();
+            entry.extend(&old);
+            if entry.len() != before {
+                pending.push(target);
+            }
+        };
+        match block.terminator {
+            Terminator::Goto(target) => visit(target),
+            Terminator::If(condition, yes, no) => {
+                if matches!(condition, Operand::Local(l) if old.contains(&l)) {
+                    return false;
+                }
+                visit(yes);
+                visit(no);
+            }
+            Terminator::Return if stage.results.iter().any(|l| old.contains(l)) => return false,
+            Terminator::Return | Terminator::Fail => {}
+        }
+    }
+    true
+}
 
 /// An in-place map kernel's parameters before its stages' scalars: the
 /// first output slice, its length, the failure flag, a pointer per other

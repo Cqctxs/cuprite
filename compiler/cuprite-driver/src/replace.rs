@@ -219,6 +219,7 @@ fn describe(tcx: TyCtxt<'_>, path: &str, job: &Job) -> String {
         function: path.to_owned(),
         entry,
         outputs,
+        write_only: job.passes.is_none() && stages.first().is_some_and(|stage| shapes::writes_only(stage)),
         inputs,
         tables: job.tables.iter().map(|table| table.element).collect(),
         repeated: job.passes.is_some(),

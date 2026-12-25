@@ -431,10 +431,19 @@ fn run_kernel(
     let mut flag = [0u32];
     let mut job = memory.job().map_err(|e| e.to_string())?;
     let mut buffers = Vec::new();
-    for output in outputs {
-        buffers.push(job.in_out(output).map_err(|e| e.to_string())?);
+    for (output, layout) in outputs.into_iter().zip(&description.outputs) {
+        // A zip leaves the suffix untouched. Only commit the prefix the
+        // kernel covers, especially when the device buffer starts zeroed.
+        let prefix = &mut output[..len * layout.size as usize];
+        let buffer = if description.write_only {
+            job.output(prefix)
+        } else {
+            job.in_out(prefix)
+        };
+        buffers.push(buffer.map_err(|e| e.to_string())?);
     }
-    let flag_buffer = job.in_out(&mut flag).map_err(|e| e.to_string())?;
+    // Output buffers start zeroed, including when reused after a failure.
+    let flag_buffer = job.output(&mut flag).map_err(|e| e.to_string())?;
     let mut launch_args = vec![Arg::Buffer(buffers[0]), Arg::U64(len as u64), Arg::Buffer(flag_buffer)];
     launch_args.extend(buffers[1..].iter().map(|&buffer| Arg::Buffer(buffer)));
     for input in inputs {
@@ -506,7 +515,7 @@ mod tests {
     // The mode and profile are read once per process, and test binaries set
     // neither, so this exercises the policy without a profile. The driver's
     // integration tests cover the GPU paths in real rewritten programs.
-    const REPEATED: &str = "cuprite kernel 4\nfunction a::repeat\nentry a__repeat\noutputs u32\ninputs\ntables\n\
+    const REPEATED: &str = "cuprite kernel 5\nfunction a::repeat\nentry a__repeat\noutputs u32\nwrite_only no\ninputs\ntables\n\
                             repeated yes\nscalars u32\nptx\n(not reached)";
 
     #[test]
