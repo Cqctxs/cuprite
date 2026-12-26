@@ -78,6 +78,85 @@ pub fn transform_indexed(values: &mut [u32]) {
     }
 }
 
+pub fn range_prefix(values: &mut [u32], count: usize, input: &[u32]) {
+    for i in 0..count {
+        values[i] = input[i].wrapping_add(i as u32);
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn range_fixed(values: &mut [u32]) {
+    for i in 0..4 {
+        values[i] = values[i].rotate_left(3);
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn range_pairs(values: &mut [(u32, u32)], bias: u32) {
+    for i in 0..values.len() {
+        let j = i;
+        if i % 2 == 0 {
+            values[j].1 = values[i].0.wrapping_add(bias);
+        }
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn range_carried(values: &mut [u32]) {
+    let mut sum = 0u32;
+    for i in 0..values.len() {
+        sum = sum.wrapping_add(values[i]);
+        values[i] = sum;
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn range_computed(values: &mut [u32], rows: usize, cols: usize) {
+    for i in 0..rows * cols {
+        values[i] = i as u32;
+    }
+}
+
+#[allow(clippy::useless_conversion, clippy::while_let_loop)]
+pub fn range_advanced(values: &mut [u32]) {
+    let mut iter = (0..values.len()).into_iter();
+    iter.start = 1;
+    loop {
+        match iter.next() {
+            Some(i) => values[i] = i as u32,
+            None => break,
+        }
+    }
+}
+
+pub fn range_scatter(values: &mut [u32]) {
+    for i in 0..values.len() {
+        values[i / 2] = i as u32;
+    }
+}
+
+pub fn range_neighbor(values: &mut [u32]) {
+    for i in 0..values.len() {
+        values[i] = values[i.saturating_sub(1)];
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn range_changed(values: &mut [u32]) {
+    for mut i in 0..values.len() {
+        let index = &mut i;
+        *index /= 2;
+        values[i] = 42;
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn range_offset(values: &mut [u32]) {
+    for i in 1..values.len() {
+        values[i] = i as u32;
+    }
+}
+
 /// Library-provided parallelism: the body is a closure Rayon calls.
 pub fn transform_rayon(values: &mut [u32]) {
     values
@@ -2362,6 +2441,13 @@ mod tests {
 
     fn map(value: u32) -> u32 {
         value.wrapping_mul(3).wrapping_add(7)
+    }
+
+    #[test]
+    fn manual_iterator_keeps_its_changed_start() {
+        let mut values = [42; 4];
+        range_advanced(&mut values);
+        assert_eq!(values, [42, 1, 2, 3]);
     }
 
     #[test]

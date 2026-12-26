@@ -13,7 +13,10 @@ use cuprite_probes as probes;
 
 type Case = (&'static str, fn(&mut [u32]), fn(u32) -> u32);
 
-const CASES: [Case; 9] = [
+const CASES: [Case; 10] = [
+    ("transform_indexed", probes::transform_indexed, |x| {
+        x.wrapping_mul(3).wrapping_add(7)
+    }),
     ("transform", probes::transform, |x| {
         x.wrapping_mul(3).wrapping_add(7)
     }),
@@ -1225,6 +1228,25 @@ fn points(state: &mut u64) -> usize {
 
 fn indexed_maps() -> usize {
     for len in LENGTHS {
+        let input: Vec<u32> = (0..len.saturating_sub(3)).map(|i| !(i as u32 * 7)).collect();
+        let mut values = vec![42; len];
+        probes::range_prefix(&mut values, input.len(), &input);
+        for (i, &value) in values.iter().enumerate() {
+            assert_eq!(value, input.get(i).map_or(42, |v| v.wrapping_add(i as u32)));
+        }
+
+        let mut values: Vec<_> = (0..len + 4).map(|i| i as u32 + 1).collect();
+        probes::range_fixed(&mut values);
+        assert_eq!(&values[..4], &[8, 16, 24, 32]);
+        assert!(values[4..].iter().copied().eq(5..len as u32 + 5));
+
+        let mut pairs: Vec<_> = (0..len).map(|i| (!(i as u32), 42)).collect();
+        probes::range_pairs(&mut pairs, 9);
+        for (i, &pair) in pairs.iter().enumerate() {
+            let first = !(i as u32);
+            assert_eq!(pair, (first, if i % 2 == 0 { first.wrapping_add(9) } else { 42 }));
+        }
+
         for width in [1, 17, 257] {
             let mut output = vec![u64::MAX; len];
             probes::indexed_grid(&mut output, width);
@@ -1245,7 +1267,7 @@ fn indexed_maps() -> usize {
             assert_eq!(value, expected, "parallel zip at {index} of {len}");
         }
     }
-    4 * LENGTHS.len()
+    7 * LENGTHS.len()
 }
 
 fn perlin_maps() -> usize {

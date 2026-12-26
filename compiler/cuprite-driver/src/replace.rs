@@ -49,7 +49,7 @@ use rustc_span::{
 };
 
 use crate::{
-    analyze::{self, Verdict},
+    analyze::{self, RangeEnd, Verdict},
     translate::{self, Feature, Leaf, Slice, Table},
 };
 
@@ -103,6 +103,7 @@ pub(crate) fn parse(spec: &str) -> Result<Vec<Replacement>, String> {
 
 /// What a rewritten function runs on the GPU.
 struct Job {
+    range: Option<RangeEnd>,
     /// The slices written, the first parameter first.
     outputs: Vec<Slice>,
     /// Applied to each element in order.
@@ -147,6 +148,7 @@ pub(crate) fn optimized_mir<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> &'tc
     let manual = settings.replacements.iter().find(|r| r.path == path).map(|replacement| {
         check_signature(tcx, def_id, replacement);
         Job {
+            range: None,
             outputs: vec![Slice { param: Local::from_usize(1), layout: Layout::number(KTy::U32), paths: vec![Vec::new()] }],
             stages: vec![multiply_add(&path, replacement.mul, replacement.add)],
             passes: Some(replacement.passes),
@@ -166,6 +168,7 @@ pub(crate) fn optimized_mir<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> &'tc
         }
         Some(match verdict {
             Verdict::Candidate(map) => Job {
+                range: map.range,
                 outputs: map.outputs,
                 stages: vec![map.function],
                 passes: None,
@@ -175,6 +178,7 @@ pub(crate) fn optimized_mir<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> &'tc
                 after_setup: map.setup_result.is_some(),
             },
             Verdict::Repeated(maps, passes) => Job {
+                range: None,
                 outputs: maps[0].outputs.clone(),
                 stages: maps.into_iter().map(|map| map.function).collect(),
                 passes: Some(passes),
@@ -189,7 +193,11 @@ pub(crate) fn optimized_mir<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> &'tc
     let Some(job) = manual.or_else(automatic) else {
         return body;
     };
-    let [entry, finished] = [ENTRY, FINISHED].map(|name| {
+    let entry = match job.range {
+        Some(RangeEnd::Argument(_) | RangeEnd::Constant(_)) => "map_prefix",
+        _ => ENTRY,
+    };
+    let [entry, finished] = [entry, FINISHED].map(|name| {
         runtime_item(tcx, name).unwrap_or_else(|| {
             tcx.dcx().fatal(format!(
                 "cuprite: `{RUNTIME_CRATE}::{name}` is not loaded; set {RUNTIME_VAR}"
@@ -213,6 +221,9 @@ fn describe(tcx: TyCtxt<'_>, path: &str, job: &Job) -> String {
     let mut scalars = Vec::new();
     if job.passes.is_some() {
         scalars.push(KTy::U32);
+    }
+    if job.range.is_some() {
+        scalars.push(KTy::U64);
     }
     scalars.extend(job.scalars.iter().map(Leaf::passed));
     Description {
@@ -522,6 +533,17 @@ fn rewrite<'tcx>(
         }
         Some(Passes::Arg(index)) => bits.push(prologue.bits(Local::from_usize(index))),
         None => {}
+    }
+    if let Some(end) = job.range {
+        // map_prefix consumes the end; the kernel sees the original length.
+        match end {
+            RangeEnd::Length => {}
+            RangeEnd::Argument(local) => bits.push(prologue.bits(local)),
+            RangeEnd::Constant(n) => bits.push(Operand::const_from_scalar(tcx, tcx.types.u64, Scalar::from_u64(n), span)),
+        }
+        let output = Operand::Copy(Place::from(job.outputs[0].param));
+        let len = prologue.assign(tcx.types.usize, Rvalue::UnaryOp(UnOp::PtrMetadata, output));
+        bits.push(prologue.bits(len));
     }
     for leaf in &job.scalars {
         bits.push(prologue.leaf_bits(leaf));

@@ -206,7 +206,7 @@ const COMMON: &[(&str, &str)] = &[
     ("palette_blend", "candidate: map over `[f32]` zipped with `others`"),
     ("palette_mix", "candidate: map over `[f32]` reading `red`, `green`, `blue`"),
     ("plain_ops", "candidate: map over `[u32]`"),
-    ("prefix_sum", "rejected: calls `core::slice::<impl [u32]>::len`, which has no GPU summary"),
+    ("prefix_sum", "rejected: indexes the output with a range other than `0usize..end`"),
     ("quantize", "candidate: map over `[i16]` reading `step`"),
     ("reassigned", "rejected: reassigns its parameter `values`"),
     ("reciprocal", "candidate: map over `[u32]`"),
@@ -235,7 +235,17 @@ const COMMON: &[(&str, &str)] = &[
     ("sr_divide", "candidate: map over `[u32]` reading `divisor`"),
     ("swap_halves", "candidate: map over `[u32]`"),
     ("transform", "candidate: map over `[u32]`"),
-    ("transform_indexed", "rejected: calls `core::slice::<impl [u32]>::len`, which has no GPU summary"),
+    ("transform_indexed", "candidate: map over `[u32]` for 0..len"),
+    ("range_prefix", "candidate: map over `[u32]` for 0..`count` indexing `input` reading `count`"),
+    ("range_fixed", "candidate: map over `[u32]` for 0..4"),
+    ("range_pairs", "candidate: map over `[(u32, u32)]` for 0..len reading `bias`"),
+    ("range_carried", "rejected: carries a value from one element to the next"),
+    ("range_computed", "rejected: uses a computed range end"),
+    ("range_advanced", "rejected: drives the range iterator manually"),
+    ("range_scatter", "rejected: accesses the output outside the current range index"),
+    ("range_neighbor", "rejected: accesses the output outside the current range index"),
+    ("range_changed", "rejected: accesses the output outside the current range index"),
+    ("range_offset", "rejected: indexes the output with a range other than `0usize..end`"),
     ("transform_iter_mut", "candidate: map over `[u32]`"),
     ("transform_rayon", "candidate: map over `[u32]`"),
     ("triple", "rejected: takes `u32`, not a `&mut` slice"),
@@ -371,13 +381,17 @@ fn automatic_rewriting_touches_only_candidates() {
         let accepted = candidates(profile);
         for (function, _) in COMMON.iter().chain(profile) {
             let mir = probes.mir(function, "optimized");
-            let rewritten = mir.contains("cuprite_runtime::map_slice");
+            let prefix = mir.contains("cuprite_runtime::map_prefix");
+            assert_eq!(prefix, matches!(*function, "range_prefix" | "range_fixed"), "{name}: {function}");
+            let rewritten = mir.contains("cuprite_runtime::map_slice") || prefix;
             assert_eq!(rewritten, accepted.contains(function), "{name}: {function}");
             match *function {
-                "indexed_grid" | "indexed_zip_rayon" | "noise_grid" | "noise_grid_rayon" | "noise_grid_prepared" => {
+                "range_prefix" | "indexed_grid" | "indexed_zip_rayon" | "noise_grid" | "noise_grid_rayon" | "noise_grid_prepared" => {
                     assert!(mir.contains(r"\nwrite_only yes\n"), "{name}: {function}");
                 }
-                "noise_row" | "repeat" => assert!(mir.contains(r"\nwrite_only no\n"), "{name}: {function}"),
+                "transform_indexed" | "range_fixed" | "range_pairs" | "noise_row" | "repeat" => {
+                    assert!(mir.contains(r"\nwrite_only no\n"), "{name}: {function}");
+                }
                 _ => {}
             }
         }
@@ -396,7 +410,7 @@ fn checks(name: &'static str, release: bool) -> std::path::PathBuf {
 const FAILED_CHECK: &str = "-> cpu (a check failed on the GPU)";
 
 /// Runtime calls the checks program makes.
-const CHECK_CALLS: usize = 44;
+const CHECK_CALLS: usize = 48;
 
 /// Calls whose checks pass keep the GPU's results; calls where one fails
 /// fall back to the CPU, which panics with the same message and leaves the
@@ -413,13 +427,14 @@ const CHECK_CALLS: usize = 44;
     ignore = "needs an NVIDIA GPU; enable the gpu-tests feature"
 )]
 fn failed_checks_on_the_gpu_behave_like_the_cpu() {
-    for (name, release, failed) in [("checks-debug", false, 20), ("checks-release", true, 17)] {
+    for (name, release, failed) in [("checks-debug", false, 21), ("checks-release", true, 18)] {
         let trace = run(&checks(name, release), true, &[]);
         let calls = trace.lines().filter(|line| line.starts_with("cuprite: ")).count();
         assert_eq!(calls, CHECK_CALLS, "{name}:\n{trace}");
         assert_eq!(trace.matches(FAILED_CHECK).count(), failed, "{name}:\n{trace}");
-        assert_eq!(trace.matches("-> cpu (no work)").count(), 1, "{name}:\n{trace}");
-        assert_eq!(trace.matches("-> gpu").count(), CHECK_CALLS - failed - 1, "{name}:\n{trace}");
+        assert_eq!(trace.matches("-> cpu (no work)").count(), 2, "{name}:\n{trace}");
+        assert_eq!(trace.matches("-> cpu (range exceeds output length)").count(), 1, "{name}:\n{trace}");
+        assert_eq!(trace.matches("-> gpu").count(), CHECK_CALLS - failed - 3, "{name}:\n{trace}");
     }
 }
 
@@ -428,7 +443,8 @@ fn failed_checks_on_the_gpu_behave_like_the_cpu() {
 #[test]
 fn checks_match_the_cpu_when_the_runtime_declines() {
     let trace = run(&checks("checks-cpu", true), false, &[]);
-    assert!(trace.lines().all(|line| line.ends_with(NO_PROFILE) || line.ends_with("-> cpu (no work)")), "{trace}");
+    assert!(trace.lines().all(|line| line.ends_with(NO_PROFILE) || line.ends_with("-> cpu (no work)")
+        || line.ends_with("-> cpu (range exceeds output length)")), "{trace}");
 }
 
 fn differential(name: &'static str) -> std::path::PathBuf {
@@ -474,7 +490,7 @@ fn rewritten_candidates_match_the_cpu_when_the_runtime_declines() {
 fn rewritten_candidates_match_the_cpu_on_the_gpu() {
     let trace = run(&differential("differential-gpu"), true, &[]);
     let non_empty = LENGTHS - 1;
-    // 9 `u32` multiply-add maps; 3 repeated maps with 1 and 13 passes;
+    // 10 `u32` multiply-add maps; 3 repeated maps with 1 and 13 passes;
     // `repeat_fixed`; 7 general maps, `mix_wide` with 5 parameter choices,
     // 8 maps that call functions, 3 held-out `ultraviolet` maps, and
     // `repeat_helper` and `repeat_damp` with 1 and 13 passes. Then 10 maps
@@ -497,7 +513,8 @@ fn rewritten_candidates_match_the_cpu_on_the_gpu() {
     // pointers and slice iterators, one of them twice (with an empty table),
     // and `struct_array_loop`.
     let with_work = LENGTHS - 3;
-    let gpu_calls = 9 * non_empty + 3 * 2 * non_empty + non_empty + (7 + 5 + 8 + 3) * non_empty
+    let gpu_calls = 10 * non_empty + 3 * 2 * non_empty + non_empty + (7 + 5 + 8 + 3) * non_empty
+        + with_work + LENGTHS + non_empty // parameter and constant ends, and conditional tuple writes
         + 2 * 2 * non_empty
         + 10 * non_empty
         + 2 * with_work

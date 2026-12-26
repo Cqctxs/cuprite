@@ -10,6 +10,8 @@
 //!   or a struct, tuple or array of numbers with no padding
 //!   (`translate::slice`), so its bytes can move to the GPU as they are.
 //!   `enumerate()` pairs a supported iterator's item with its zero-based index.
+//!   A zero-based integer range can also supply that index when every
+//!   access to the output is to the current element (see `indexed`).
 //!   The loop may `zip` the slice with other `&mut` slices, which it then
 //!   writes too, and with read-only slices; it may index read-only slices
 //!   of numbers; and other parameters are plain data. The loop body may
@@ -57,6 +59,9 @@ use crate::{
     translate::{self, Lane, Leaf, Slice, Table},
 };
 
+mod indexed;
+pub(crate) use indexed::RangeEnd;
+
 /// A map's parameters.
 struct Params {
     /// The first parameter, the slice it changes.
@@ -82,6 +87,7 @@ pub(crate) const AUTO_VAR: &str = "CUPRITE_AUTO";
 /// One map: what it does to each element of its slices.
 #[derive(Clone, Debug)]
 pub(crate) struct Map {
+    pub(crate) range: Option<RangeEnd>,
     /// The slices it writes: the first parameter, then any other `&mut`
     /// slices zipped with it.
     pub(crate) outputs: Vec<Slice>,
@@ -102,7 +108,7 @@ pub(crate) struct Map {
 #[derive(Clone, Debug)]
 pub(crate) enum Verdict {
     /// One pass of a map.
-    Candidate(Map),
+    Candidate(Box<Map>),
     /// Maps applied in order, all of that `passes` times, which can stay on
     /// the GPU throughout. None of them reads inputs or scalars.
     Repeated(Vec<Map>, Passes),
@@ -228,11 +234,12 @@ fn compose(tcx: TyCtxt<'_>, slice: &Slice, calls: &[LocalDefId], passes: Passes)
         match verdict(tcx, callee) {
             Some(Verdict::Candidate(map))
                 if matches!(&map.outputs[..], [output] if output.layout == slice.layout)
+                    && map.range.is_none()
                     && map.scalars.is_empty()
                     && map.inputs.is_empty()
                     && map.tables.is_empty() =>
             {
-                stages.push(map)
+                stages.push(*map)
             }
             _ => {
                 return Verdict::Rejected(format!(
@@ -260,6 +267,14 @@ fn element_name(tcx: TyCtxt<'_>, def_id: LocalDefId) -> String {
 /// `weights` reading `scale`", or "map over `[f64]` also writing `ys`".
 fn describe_map(tcx: TyCtxt<'_>, def_id: LocalDefId, map: &Map) -> String {
     let mut text = format!("map over `[{}]`", element_name(tcx, def_id));
+    if let Some(end) = map.range {
+        let bound = match end {
+            RangeEnd::Length => "len".to_owned(),
+            RangeEnd::Argument(local) => parameter(tcx, def_id, local),
+            RangeEnd::Constant(n) => n.to_string(),
+        };
+        text += &format!(" for 0..{bound}");
+    }
     let names = |locals: Vec<Local>| -> String {
         let mut seen = Vec::new();
         for local in locals {
@@ -397,17 +412,23 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
     }
 
     fn recognize(&self, setup: Option<(Setup, translate::ParameterData)>) -> Result<Verdict> {
-        // A loop over a range that calls maps repeats them; a range loop
-        // inside a loop over the slice is part of that loop's body.
-        if self.counts_passes() && !self.iterates_slice() {
-            self.recognize_region()
+        // A range either indexes the output directly or repeats whole maps.
+        // A range inside a slice iterator belongs to that iterator's body.
+        let map = if self.counts_passes() && !self.iterates_slice() {
+            let pointers = self.output_pointers();
+            if pointers.is_empty() {
+                return self.recognize_region();
+            }
+            self.recognize_indexed(pointers)
         } else if let Some(setup) = setup {
             // A table used as a whole value can still work in the original
             // scalar representation. Preserve that path if the table view fails.
-            self.recognize_map(Some(setup)).or_else(|reason| self.recognize_map(None).map_err(|_| reason)).map(Verdict::Candidate)
+            self.recognize_map(Some(setup))
+                .or_else(|reason| self.recognize_map(None).map_err(|_| reason))
         } else {
-            self.recognize_map(None).map(Verdict::Candidate)
-        }
+            self.recognize_map(None)
+        }?;
+        Ok(Verdict::Candidate(Box::new(map)))
     }
 
     /// A map: a `for` loop over the slice, or a `for_each` call on it.
@@ -427,10 +448,16 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
             return self.recognize_each(params, &calls, &eaches);
         }
         let (header, traced) = self.outer_loop(&calls, &params)?;
+        self.translate_for(&params, &calls, header, traced)
+    }
+
+    fn translate_for(
+        &self, params: &Params, calls: &[(BasicBlock, Known)], header: LoopHeader<'a, 'tcx>, traced: Traced,
+    ) -> Result<Map> {
         let is_header = |block| self.is_header(block, header.next_block);
         let iteration = translate::Iteration::For { option: header.option, start: header.some, is_header: &is_header };
-        let translated = self.translate_map(&params, &traced, iteration)?;
-        self.check_rest(&calls, &translated.blocks, &traced.chain, &header)?;
+        let translated = self.translate_map(params, &traced, iteration)?;
+        self.check_rest(calls, &translated.blocks, &traced.chain, &header)?;
         self.finish_map(traced, translated, params.setup)
     }
 
@@ -483,6 +510,12 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
         let mut chain = HashSet::new();
         let mut plumbing = HashSet::from([receiver]);
         let lane = self.lanes(receiver, params, &mut chain, &mut plumbing)?;
+        self.trace_slices(params, lane, chain, plumbing)
+    }
+
+    fn trace_slices(
+        &self, params: &Params, lane: Lane, chain: HashSet<BasicBlock>, plumbing: HashSet<Local>,
+    ) -> Result<Traced> {
         let mut output_locals = Vec::new();
         lane.outputs(&mut output_locals);
         if output_locals.iter().filter(|&&local| local == SLICE).count() != 1 {
@@ -573,6 +606,7 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
             }
         }
         Ok(Map {
+            range: None,
             setup_result: setup.map(|setup| setup.optimized),
             outputs: traced.outputs,
             function: translated.function,
@@ -1150,13 +1184,13 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
             }
     }
 
-    /// `next`'s receiver must be `(a..b).into_iter()` with integer constants
-    /// `a` and `b`, or `(0..n).into_iter()` with `n` the pass-count
-    /// parameter. Returns the `into_iter` block and the number of passes.
-    fn pass_count(&self, receiver: &Operand<'tcx>) -> Result<(BasicBlock, Passes)> {
+    /// Trace `next` to the range literal passed to `into_iter`.
+    fn range_bounds(
+        &self, receiver: &Operand<'tcx>, plumbing: &mut HashSet<Local>,
+    ) -> Result<(BasicBlock, &'a Operand<'tcx>, &'a Operand<'tcx>)> {
         let unsupported = || "has an unsupported counted loop".to_string();
         let iterator = Self::operand_local(receiver).ok_or_else(unsupported)?;
-        let Some(Origin::Call(block)) = self.origin(iterator) else {
+        let Some(Origin::Call(block)) = self.origin_through(iterator, plumbing) else {
             return Err(unsupported());
         };
         let TerminatorKind::Call { func, args, .. } =
@@ -1179,9 +1213,16 @@ impl<'a, 'tcx> Recognizer<'a, 'tcx> {
         let [start, end] = fields.raw.as_slice() else {
             return Err(unsupported());
         };
-        if !self.tcx.is_lang_item(adt, LangItem::Range) {
+        if !self.tcx.is_lang_item(adt, LangItem::Range) || !translate::never_reassigned(self.body, range) {
             return Err(unsupported());
         }
+        plumbing.insert(range);
+        Ok((block, start, end))
+    }
+
+    /// A constant number of passes, or the pass-count parameter.
+    fn pass_count(&self, receiver: &Operand<'tcx>) -> Result<(BasicBlock, Passes)> {
+        let (block, start, end) = self.range_bounds(receiver, &mut HashSet::new())?;
         let constant = |operand: &Operand<'tcx>| match operand {
             Operand::Constant(constant) => integer_constant(constant),
             _ => None,

@@ -95,6 +95,19 @@ fn main() {
         }
     };
 
+    // Leave the prefix written before either slice runs out exactly as Rust would.
+    let input: Vec<_> = (0..LEN as u32).rev().collect();
+    for (end, output_len) in [(0, LEN), (LEN - 1, LEN), (LEN, LEN - 1), (LEN + 1, LEN + 1)] {
+        count(check("range_prefix", &vec![42; output_len],
+            |v| probes::range_prefix(v, end, &input),
+            |v| {
+                for i in 0..end {
+                    v[i] = input[i].wrapping_add(i as u32);
+                }
+            },
+        ));
+    }
+
     // Bounds checks: every index in range, then one out of range.
     let bytes: Vec<u8> = (0..LEN).map(|i| (i * 7 % 256) as u8).collect();
     let full: Vec<u8> = (0..=255u8).rev().collect();

@@ -275,7 +275,19 @@ impl<'tcx> Translator<'tcx> {
     /// The slot a place names.
     pub(super) fn place(&mut self, frame: &mut Frame<'_, 'tcx>, place: &Place<'tcx>) -> Result<Slot> {
         let mut slot = self.local_slot(frame, place.local)?;
-        for (depth, element) in place.projection.iter().enumerate() {
+        // In a range map the output slot holds just this thread's element.
+        // Prove the slice projection before resolving any fields within it.
+        let lane = frame.loop_rules.as_ref().map(|rules| rules.shape.lane);
+        let skip = match lane {
+            Some(super::Lane::Range { output, indices, .. }) if place.local == *output => {
+                match place.projection.as_slice() {
+                    [ProjectionElem::Deref, ProjectionElem::Index(i), ..] if indices.contains(i) => 2,
+                    _ => return Err("accesses the output outside the current range index".into()),
+                }
+            }
+            _ => 0,
+        };
+        for (depth, element) in place.projection.iter().enumerate().skip(skip) {
             if let Slot::Bytes { numbers, offset } = &slot {
                 let ty = Place::ty_from(place.local, &place.projection[..depth], frame.body, self.tcx).ty;
                 let layout = self.layout(ty)?;

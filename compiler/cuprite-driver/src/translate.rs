@@ -75,6 +75,8 @@ pub(crate) enum Lane {
     Input(Local),
     /// The zero-based `usize` from enumerating a forward slice iterator.
     Index,
+    /// A zero-based range. Only the proven index copies may address the output.
+    Range { output: Local, indices: HashSet<Local>, lengths: Vec<Local> },
     Pair(Box<Lane>, Box<Lane>),
 }
 
@@ -82,7 +84,7 @@ impl Lane {
     /// The input slices, in the order the tuple names them.
     pub(crate) fn inputs(&self, out: &mut Vec<Local>) {
         match self {
-            Lane::Output(_) | Lane::Index => {}
+            Lane::Output(_) | Lane::Index | Lane::Range { .. } => {}
             Lane::Input(local) => out.push(*local),
             Lane::Pair(a, b) => {
                 a.inputs(out);
@@ -94,7 +96,7 @@ impl Lane {
     /// The slices written, in the order the tuple names them.
     pub(crate) fn outputs(&self, out: &mut Vec<Local>) {
         match self {
-            Lane::Output(local) => out.push(*local),
+            Lane::Output(local) | Lane::Range { output: local, .. } => out.push(*local),
             Lane::Input(_) | Lane::Index => {}
             Lane::Pair(a, b) => {
                 a.outputs(out);
@@ -209,6 +211,9 @@ pub(crate) fn translate<'tcx>(
     for _ in shape.tables {
         params.extend([KTy::Ptr, KTy::U64]);
     }
+    if matches!(shape.lane, Lane::Range { .. }) {
+        params.push(KTy::U64);
+    }
     params.extend(shape.leaves.iter().map(Leaf::passed));
     let (builder, kernel_params) = Builder::new(name, &params);
     let mut translator = Translator::new(tcx, builder);
@@ -239,6 +244,16 @@ pub(crate) fn translate<'tcx>(
         elements.insert(slice.param, tree);
     }
     translator.elements = results.iter().copied().collect();
+    let leaf_params = if let Lane::Range { output, lengths, .. } = shape.lane {
+        let (&length, rest) = leaf_params.split_first().expect("range output length");
+        for &local in lengths {
+            slots.insert(local, Slot::Scalar(translator.b.copy(length)));
+        }
+        slots.insert(*output, elements[output].clone());
+        rest
+    } else {
+        leaf_params
+    };
     translator.bind_parameters(body, shape, table_params, leaf_params, &mut slots)?;
     let item = lane_slot(shape.lane, &elements, &mut translator.b);
     if let Iteration::For { option, .. } = &shape.iteration {
@@ -329,7 +344,7 @@ pub(crate) fn check_function<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body
 fn lane_slot(lane: &Lane, elements: &HashMap<Local, Slot>, builder: &mut Builder) -> Slot {
     match lane {
         Lane::Output(local) | Lane::Input(local) => Slot::Ref(Box::new(elements[local].clone())),
-        Lane::Index => {
+        Lane::Index | Lane::Range { .. } => {
             // A linear map assigns one thread to each element, in slice order.
             // The kernel's bounds check excludes threads past the final element.
             let index = builder.special(cuprite_kernel::Special::X);

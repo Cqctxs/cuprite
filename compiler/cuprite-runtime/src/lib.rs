@@ -110,6 +110,7 @@ enum Decline {
     NoWork,
     /// More elements than a launch numbers.
     TooLong,
+    RangeExceedsSlice,
     /// No profile, or one that cannot be used.
     Profile(&'static str),
     Policy(Choice),
@@ -130,6 +131,7 @@ impl fmt::Display for Decline {
             Self::Mode(reason) | Self::Profile(reason) => f.write_str(reason),
             Self::NoWork => f.write_str("no work"),
             Self::TooLong => f.write_str("too many elements for one launch"),
+            Self::RangeExceedsSlice => f.write_str("range exceeds output length"),
             Self::Policy(choice) => write!(f, "{choice}"),
             Self::Busy => f.write_str("GPU busy"),
             Self::Poisoned => f.write_str("runtime poisoned"),
@@ -209,6 +211,24 @@ fn described(text: &'static str) -> Read {
 /// slice of the element its layout or table type describes, borrowed for
 /// the whole call, mutably for the outputs, which must not overlap.
 pub unsafe fn map_slice<T>(values: &mut [T], description: &'static str, args: &[u64]) -> u64 {
+    let len = values.len();
+    // SAFETY: passed on from the caller.
+    unsafe { map(values, len, description, args) }
+}
+
+/// Like [`map_slice`], with the exclusive range end prepended to `args`.
+/// Leave an oversized range to Rust, including all writes before a panic.
+///
+/// # Safety
+/// The remaining arguments must meet the requirements of [`map_slice`].
+pub unsafe fn map_prefix<T>(values: &mut [T], description: &'static str, args: &[u64]) -> u64 {
+    let Some((&end, args)) = args.split_first() else { return UNTIMED };
+    let Ok(len) = usize::try_from(end) else { return UNTIMED };
+    // SAFETY: passed on from the caller.
+    unsafe { map(values, len, description, args) }
+}
+
+unsafe fn map<T>(values: &mut [T], len: usize, description: &'static str, args: &[u64]) -> u64 {
     let described = described(description);
     let (function, passes) = match &*described {
         Ok(d) if d.description.repeated => {
@@ -218,8 +238,11 @@ pub unsafe fn map_slice<T>(values: &mut [T], description: &'static str, args: &[
         Err(_) => ("(unreadable kernel)", 0),
     };
     let outcome = match &*described {
-        // SAFETY: passed on from the caller.
-        Ok(d) => unsafe { dispatch(values, d, args, passes) },
+        Ok(d) => match values.get_mut(..len) {
+            // SAFETY: passed on from the caller.
+            Some(prefix) => unsafe { dispatch(prefix, d, args, passes) },
+            None => Err(Decline::RangeExceedsSlice),
+        },
         Err(reason) => Err(Decline::Failed(format!("kernel description: {reason}"))),
     };
     let counter = if outcome.is_ok() {
@@ -229,7 +252,6 @@ pub unsafe fn map_slice<T>(values: &mut [T], description: &'static str, args: &[
     };
     counter.fetch_add(1, Ordering::Relaxed);
     if tracing() {
-        let len = values.len();
         match &outcome {
             Ok(None) => eprintln!("cuprite: {function} len={len} passes={passes} -> gpu"),
             Ok(Some(choice)) => {
@@ -250,7 +272,7 @@ pub unsafe fn map_slice<T>(values: &mut [T], description: &'static str, args: &[
                 timings.push(Timing {
                     token,
                     start: Instant::now(),
-                    len: values.len(),
+                    len,
                     passes,
                     kernel: d.key,
                 })
