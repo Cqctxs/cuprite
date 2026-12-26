@@ -529,7 +529,8 @@ DONE:
         let mut memory = open();
         let add_seven = memory.kernel(KERNELS_PTX, "add_seven").unwrap();
 
-        for len in LENGTHS {
+        // Include an uneven, multi-chunk host commit.
+        for len in LENGTHS.into_iter().chain([4 * 1024 * 1024 + 3]) {
             let mut values = input(len);
             let expected: Vec<u32> = values.iter().map(|v| v.wrapping_add(56)).collect();
             let before = memory.stats();

@@ -419,11 +419,44 @@ impl<'a, B: MemoryBackend> JobCore<'a, B> {
         for slot in slots {
             let downloads = slot.downloads();
             if let (Host::Output(host) | Host::InOut(host), true, false) = (slot.host, downloads, vetoed) {
-                host.copy_from_slice(&slot.storage.staging);
+                commit(host, &slot.storage.staging);
             }
             self.manager.recycle(slot.storage);
         }
         Ok(!vetoed)
+    }
+}
+
+/// Split large downloads only after every transfer and check has succeeded.
+/// Keep at least 4 MiB per thread to amortize thread startup, and cap the
+/// fan-out as memory bandwidth saturates after a few concurrent copies.
+fn commit(host: &mut [u8], staging: &[u8]) {
+    const MIN_CHUNK: usize = 4 * 1024 * 1024;
+    assert_eq!(host.len(), staging.len());
+    if host.len() < 2 * MIN_CHUNK {
+        host.copy_from_slice(staging);
+        return;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = (host.len() / MIN_CHUNK).min(cores).min(4);
+    let chunk = host.len().div_ceil(threads);
+    let copied = std::thread::scope(|scope| {
+        let mut parts = host.chunks_mut(chunk).zip(staging.chunks(chunk));
+        let (last, source) = parts.next_back().unwrap();
+        for (dest, src) in parts {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || dest.copy_from_slice(src))
+                .is_err()
+            {
+                return false;
+            }
+        }
+        last.copy_from_slice(source);
+        true
+    });
+    if !copied {
+        // All started threads have joined. Replay the copy on this thread.
+        host.copy_from_slice(staging);
     }
 }
 
@@ -623,6 +656,52 @@ mod tests {
         assert_eq!(manager.stats().downloads, 0);
         // The second wait succeeded, so nothing is quarantined.
         assert!(!manager.poisoned);
+    }
+
+    /// The last chunk can be shorter than the others. Distinct chunks
+    /// and guard bytes catch shifted, skipped and out-of-slice copies.
+    #[test]
+    fn large_commits_cover_the_borrowed_slice_exactly() {
+        const MIB: usize = 1024 * 1024;
+        let mut host = vec![0xff; 16 * MIB + 5];
+        let mut source = vec![0; host.len()];
+        for (index, chunk) in source.chunks_mut(MIB).enumerate() {
+            chunk.fill(index as u8);
+        }
+        for len in [8 * MIB - 1, 8 * MIB, 12 * MIB + 1, 16 * MIB + 3] {
+            host.fill(0xff);
+            commit(&mut host[1..=len], &source[..len]);
+            assert_eq!(host[0], 0xff);
+            assert!(host[1..=len] == source[..len], "length {len}");
+            assert_eq!(host[len + 1], 0xff);
+        }
+    }
+
+    #[test]
+    fn large_downloads_wait_for_the_flag_and_successful_completion() {
+        const LEN: usize = 8 * 1024 * 1024 + 1;
+        let source = vec![42u8; LEN];
+        let mut host = vec![7u8; LEN];
+        for failure in [Some(Operation::Download), Some(Operation::Synchronize), None] {
+            let mut manager = failing_manager(failure.as_slice());
+            let mut flag = [0u32];
+            let mut job = manager.job().unwrap();
+            let input = job.input(&source).unwrap();
+            let output = job.output(&mut host).unwrap();
+            let check = job.output(&mut flag).unwrap();
+            copy(&mut job, input, output);
+            if failure.is_none() {
+                add_one(&mut job, check);
+            }
+            let result = job.finish_unless(check);
+            if failure.is_some() {
+                assert!(result.is_err());
+            } else {
+                assert!(!result.unwrap());
+            }
+            assert!(host.iter().all(|&b| b == 7));
+            assert_eq!(flag, [0]);
+        }
     }
 
     /// A nonzero flag keeps every result from the CPU slices; a zero one
